@@ -1,0 +1,81 @@
+\documentclass[9pt]{extarticle}
+\usepackage[a4paper,margin=1.5cm,top=1.1cm,bottom=1.1cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[bitstream-charter]{mathdesign}
+\usepackage{amsmath,enumitem,titlesec,tabularx,array,booktabs,xcolor,tikz}
+\usetikzlibrary{calc,positioning,arrows.meta}
+\definecolor{navy}{RGB}{26,58,107}
+\titleformat{\section}{\color{navy}\normalfont\bfseries\fontsize{10}{11}\selectfont}{\thesection.}{0.4em}{}
+\titlespacing{\section}{0pt}{5pt plus 1pt}{1.5pt}
+\setlist{nosep,leftmargin=1.15em,topsep=1pt}
+\setlength{\parindent}{0pt}\setlength{\parskip}{2.2pt}
+\pagestyle{empty}
+\newcommand{\smi}{\texttt{nvidia-smi}/NVML}
+
+\begin{document}
+
+\begin{center}
+{\fontsize{13}{14}\selectfont\bfseries Grid-Signal-Steered Optimal LLM Inference}\\[1pt]
+{\fontsize{9}{10}\selectfont\itshape\color{black!60} A control-oriented project plan: telemetry, estimation, engine instrumentation, closed-loop control}
+\end{center}
+\vspace{-4pt}
+
+\section{Motivation and gap}
+Current LLM serving optimizes throughput (tokens/s) or efficiency (J~token). A missing segment is operation in a \emph{dynamically constrained regime}: a datacenter may be limited to e.g.\ 60\% power draw for a 15-minute interval while maximizing economic return (demand response / price- or carbon-steered compute). The goal of the project is to close the loop at device level with runtime inference knobs.
+
+\section{Strategy and goals}
+Inference engines (mistral.rs, vLLM) expose runtime-settable parameters; hardware knobs are reachable via NVIDIA APIs:
+\begin{enumerate}[label=(\arabic*)]
+  \item \textbf{Engine knobs:} batch/concurrency cap, speculative-decoding depth, chunked-prefill size (fork mistral.rs, Rust control API).
+  \item \textbf{Hardware knobs:} power cap, clock frequency (fan speed?).
+\end{enumerate}
+\textbf{Central hypothesis:} onboard power telemetry is flawed, so a model-based \emph{estimator} is required as the feedback mechanism. The deliverable is a plant model mapping control inputs and disturbances to power draw and tokens/s, an estimator, and a controller tracking a time-varying cap with minimal throughput loss.
+
+\begin{center}
+\begin{tikzpicture}[font=\fontsize{7}{8}\selectfont, node distance=4mm and 9mm,
+  box/.style={draw=navy, rounded corners=1pt, fill=navy!6, inner sep=2.2pt, minimum height=6.5mm, align=center},
+  lbl/.style={above=1.6pt, fill=white, inner sep=0.8pt, font=\fontsize{6}{7}\selectfont\itshape\color{black!60}}]
+\node[box] (ref) {grid signal $r(t)$\\ cap trajectory};
+\node[box, right=of ref] (ctrl) {controller\\ PID / MPC / RL};
+\node[box, right=of ctrl] (plant) {plant: GPU +\\ infer.\ engine};
+\node[box, right=of plant] (sens) {sensors: NVML,\\ engine, node};
+\coordinate (midcp) at ($(ctrl)!0.5!(plant)$);
+\node[box, below=5mm of midcp] (est) {estimator (model):\\ $\hat{x}(t)$ from $y(t)$};
+\draw[-{Stealth[length=1.6mm]}] (ref) -- (ctrl);
+\draw[-{Stealth[length=1.6mm]}] (ctrl) -- node[lbl]{inputs $u(t)$} (plant);
+\draw[-{Stealth[length=1.6mm]}] (plant) -- (sens);
+\draw[-{Stealth[length=1.6mm]}] (sens.south) |- node[lbl, pos=0.3]{telemetry $y(t)$} (est.east);
+\draw[-{Stealth[length=1.6mm]}] (est.north -| ctrl.south) -- node[lbl, left]{$\hat{x}(t)$} (ctrl.south);
+\end{tikzpicture}
+\end{center}
+\vspace{-6pt}
+
+\section{Phase 1 --- Telemetry and data collection}
+Design of experiments sweeping knobs plus disturbances (context length, prefill/decode mix, request rate); step responses for dynamics; socket-level measurement as ground truth:
+\begin{center}\footnotesize
+\begin{tabularx}{\textwidth}{@{}p{2.35cm}XX@{}}
+\toprule
+\textbf{Layer} & \textbf{Examples}\\
+\midrule
+\smi\ (fast) & \texttt{power.draw}, \texttt{power.draw.instant}, SM/mem clocks, throttle-reason bitmask, P-state \\
+DCGM / counters & \texttt{TOTAL\_ENERGY\_CONSUMPTION} (mJ) \\
+\smi\ (slow) & GPU/HBM temperature, FB\_USED, utilization \%\\
+Engine (exact) & tokens/s, running/waiting batch, queue depth, KV-cache usage, prefix hit rate, spec.\ acceptance rate, arrival rate\\
+Node & RAPL CPU/DRAM counters, BMC/PSU power\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Phase 2 --- Modelling and estimation}
+Plant model: power and tokens/s as functions of knobs, utilization, temperature; first-order-plus-delay dynamics from step responses. The \textbf{estimator}, Kalman or ANN to de-alias and reconstruct true power.
+
+\section{Phase 3 --- Controller design}
+Outer loop maps the grid signal to a cap trajectory (5--15\,min market interval); inner loop allocates knobs to meet the cap with maximum tokens/J under latency SLOs. PID as floor; MPC over the differentiable model as primary; shielded RL (trained on the fitted simulator) as upper-bound comparison.
+
+\section{Phase 4 --- Verification}
+Forked engine + controller on an A100 (or available datacenter GPU) serving an open-source LLM; synthetic cap schedule at 15-minute intervals. Metrics: cap violation \%, tokens/J, SLO violations, settling time. Baselines: no control, naive power-cap-only, PID.
+
+\section{Timeline and risks}
+6 months: P1 (months 1--2), P2 (months 3--4), P3 (months 4--5), P4 (month 6). Risks: telemetry limits (characterize first); knob privileges require bare metal/root; sim-to-real gap; scope fixed to one GPU, one model, vLLM/mistral.rs stack.
+
+\end{document}

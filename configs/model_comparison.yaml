@@ -1,0 +1,80 @@
+run:
+  name: model-comparison
+  seed: 19
+  models_file: models.yaml
+  output_root: ../data/runs
+
+server:
+  binary: mistralrs
+  host: 127.0.0.1
+  port: 0
+  startup_timeout_s: 1200
+  stop_timeout_s: 30
+
+telemetry:
+  rate_hz: 20
+  smi_fallback_hz: 2
+  serial_port: null
+
+metrics:
+  rate_hz: 5
+
+protocol:
+  warmup_s: 10
+  duration_s: 30
+  cooldown_s: 60
+  repeats: 1
+  baseline_s: 5
+  idle_stable_power_w: 2.0
+  idle_stable_temp_c: 1.0
+
+engine_defaults:
+  max_model_len: null
+  max_seqs: 8
+  max_num_batched_tokens: 4096
+  max_prefill_chunk_tokens: 512
+  prefix_cache_n: 0
+  paged_attn: auto
+  kv_cache: 1GiB
+
+engines:
+  - model: qwen2.5-0.5b
+    max_model_len: null
+    kv_cache: 1GiB
+  - model: qwen3.5-2b
+    max_model_len: null
+    max_seqs: 3
+    max_num_batched_tokens: 128
+    max_prefill_chunk_tokens: 128
+    kv_cache: 1GiB
+  - model: qwen3-4b
+    max_model_len: null
+    kv_cache: 2GiB
+
+design:
+  type: steady_state
+  workload: closed
+  n_lhs: 0
+  repeats: 1
+  factors:
+    concurrency: [1, 3]
+    prompt_tokens: [128, 1024]
+    max_tokens: [32, 64]
+    temperature: [0.0, 0.7]
+  anchors:
+    - concurrency: 1
+      prompt_tokens: 128
+      max_tokens: 32
+      temperature: 0.0
+    - concurrency: 3
+      prompt_tokens: 128
+      max_tokens: 32
+      temperature: 0.0
+    - concurrency: 1
+      prompt_tokens: 1024
+      max_tokens: 32
+      temperature: 0.0
+    - concurrency: 3
+      prompt_tokens: 1024
+      max_tokens: 64
+      temperature: 0.7

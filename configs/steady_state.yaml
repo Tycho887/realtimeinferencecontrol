@@ -1,0 +1,70 @@
+run:
+  name: steady-state
+  seed: 11
+  models_file: models.yaml
+  output_root: ../data/runs
+
+server:
+  binary: mistralrs
+  host: 127.0.0.1
+  port: 0
+  startup_timeout_s: 900
+  stop_timeout_s: 30
+
+telemetry:
+  rate_hz: 20
+  smi_fallback_hz: 2
+  serial_port: null
+
+metrics:
+  rate_hz: 5
+
+protocol:
+  warmup_s: 15
+  duration_s: 60
+  cooldown_s: 120
+  repeats: 2
+  baseline_s: 10
+  idle_stable_power_w: 2.0
+  idle_stable_temp_c: 1.0
+
+engine_defaults:
+  max_model_len: 4096
+  max_seqs: 32
+  max_num_batched_tokens: 4096
+  max_prefill_chunk_tokens: 512
+  prefix_cache_n: 0
+  paged_attn: auto
+  kv_cache: 1GiB
+
+engines:
+  - model: qwen2.5-0.5b
+    max_model_len: null
+
+design:
+  type: steady_state
+  workload: closed
+  n_lhs: 16
+  repeats: 2
+  factors:
+    concurrency: [1, 2, 4, 8, 16]
+    prompt_tokens: [128, 512, 2048, 4096]
+    max_tokens: [16, 64, 256]
+    temperature: [0.0, 0.7, 1.0]
+  anchors:
+    - concurrency: 1
+      prompt_tokens: 128
+      max_tokens: 16
+      temperature: 0.0
+    - concurrency: 1
+      prompt_tokens: 4096
+      max_tokens: 16
+      temperature: 0.0
+    - concurrency: 16
+      prompt_tokens: 128
+      max_tokens: 256
+      temperature: 0.0
+    - concurrency: 8
+      prompt_tokens: 2048
+      max_tokens: 64
+      temperature: 0.7

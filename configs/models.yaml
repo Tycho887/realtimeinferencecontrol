@@ -1,0 +1,26 @@
+models:
+  qwen2.5-0.5b:
+    model_id: unsloth/Qwen2.5-0.5B-Instruct
+    tokenizer_id: unsloth/Qwen2.5-0.5B-Instruct
+    architecture: qwen2-dense
+    quantization: bf16
+    max_model_len_options: [2048, 4096, 8192]
+    notes: Small bring-up model, weights cached.
+
+  qwen3.5-2b:
+    model_id: mistralrs-community/Qwen3.5-2B-UQFF
+    from_uqff: q4k-0.uqff
+    tokenizer_id: mistralrs-community/Qwen3.5-2B-UQFF
+    architecture: qwen3.5-hybrid-gdn-multimodal
+    quantization: uqff-q4k
+    max_model_len_options: [2048, 4096, 8192]
+    notes: Supported substitute for the unsupported compressed-tensors 4-bit checkpoint.
+
+  qwen3-4b:
+    model_id: mistralrs-community/Qwen3-4B-UQFF
+    from_uqff: q4k-0.uqff
+    tokenizer_id: mistralrs-community/Qwen3-4B-UQFF
+    architecture: qwen3-dense
+    quantization: uqff-q4k
+    max_model_len_options: [2048, 4096, 8192]
+    notes: q4k shard and residual are cached locally.

@@ -174,12 +174,20 @@ def _write_trial(
     windows: dict[str, Any],
     server: MistralServer,
     trial_error: str = "",
+    artifacts: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     telemetry = [row for row in rows if row.get("source") in {"nvml", "nvidia-smi", "meter"}]
     metrics = [row for row in rows if row.get("source") == "metrics"]
     write_rows(trial_dir / "telemetry.parquet", telemetry)
     write_rows(trial_dir / "metrics.parquet", metrics)
     write_rows(trial_dir / "requests.parquet", _request_rows(requests))
+    write_rows(trial_dir / "system.parquet", [row for row in rows if row.get("source") == "system"])
+    for name, values in (artifacts or {}).items():
+        if name == "swarm_results":
+            (trial_dir / "swarm_results.jsonl").write_text(
+                "".join(json.dumps(row, default=str) + "\n" for row in values))
+        else:
+            write_rows(trial_dir / f"{name}.parquet", values)
     metadata = {
         "trial": asdict(trial),
         "engine": {
@@ -203,7 +211,15 @@ def _write_trial(
     return metadata
 
 
-def run_experiment(cfg: RunConfig, run_id: str | None = None, dry_run: bool = False) -> Path:
+def run_experiment(cfg: RunConfig, run_id: str | None = None, dry_run: bool = False,
+                   max_runtime_minutes: float | None = None, resume: bool = False) -> Path:
+    if cfg.design.get("type") == "campaign" and not dry_run:
+        from .campaign import run_campaign
+        return run_campaign(cfg, run_id=run_id, max_runtime_minutes=max_runtime_minutes, resume=resume)
+    if resume:
+        raise ValueError("--resume requires a campaign configuration and no --dry-run")
+    if max_runtime_minutes is not None and cfg.design.get("type") != "campaign":
+        raise ValueError("--max-runtime-minutes requires a campaign configuration")
     trials = build_trials(cfg)
     if dry_run:
         by_engine: dict[str, int] = {}
@@ -259,6 +275,8 @@ def run_experiment(cfg: RunConfig, run_id: str | None = None, dry_run: bool = Fa
             prompt_factory = PromptFactory(engine.model.tokenizer_id)
             server = MistralServer(engine, cfg.server, run_dir / "server.log")
             server.start()
+            if collectors.system:
+                collectors.system.set_process(server.process.pid)
             metrics_sampler = MetricsSampler(server.url, cfg.metrics.rate_hz, context, buffer)
             metrics_sampler.start()
             context.set(
@@ -277,6 +295,7 @@ def run_experiment(cfg: RunConfig, run_id: str | None = None, dry_run: bool = Fa
                     requests: list[RequestResult] = []
                     windows: dict[str, Any] = {}
                     trial_error = ""
+                    artifacts = {}
                     trial_start = time.perf_counter()
                     try:
                         buffer.drain()
@@ -327,39 +346,23 @@ def run_experiment(cfg: RunConfig, run_id: str | None = None, dry_run: bool = Fa
                             engine_id=engine.engine_id,
                             model_label=engine.model.label,
                         )
-                        measure_start = time.perf_counter()
-                        segment_windows = []
-                        for segment in trial.segments:
-                            context.set(
-                                trial_id=trial.trial_id,
-                                phase="measure",
-                                engine_id=engine.engine_id,
-                                model_label=engine.model.label,
-                                segment_label=segment.label,
-                            )
-                            segment_start = time.perf_counter()
-                            requests.extend(
-                                _run_segment_async(
-                                    server.url,
-                                    engine.model.label,
-                                    prompt_factory,
-                                    segment,
-                                    trial.trial_id,
-                                    "measure",
-                                    None,
-                                    cfg.seed,
-                                )
-                            )
-                            segment_windows.append(
-                                _segment_window(segment.label, segment_start, time.perf_counter())
-                            )
-                            rows.extend(buffer.drain())
-                        measure_end = time.perf_counter()
-                        windows["measure"] = {
-                            "start_perf": measure_start,
-                            "end_perf": measure_end,
-                            "segments": segment_windows,
-                        }
+                        async def measure_schedule():
+                            runner = WorkloadRunner(server.url, engine.model.label, prompt_factory, cfg.seed)
+                            def transition(segment, start):
+                                context.set(trial_id=trial.trial_id, phase="measure",
+                                    engine_id=engine.engine_id, model_label=engine.model.label,
+                                    segment_label=segment.label)
+                            try:
+                                window = await runner.run_schedule(list(trial.segments), trial.trial_id,
+                                    "measure", on_transition=transition)
+                                return window, list(runner.results), runner.controls, runner.events
+                            finally:
+                                await runner.close()
+                        window, measured_requests, controls, events = asyncio.run(measure_schedule())
+                        windows["measure"] = window
+                        requests.extend(measured_requests)
+                        artifacts = {"controls": controls, "request_events": events}
+                        rows.extend(buffer.drain())
 
                         context.set(
                             trial_id=trial.trial_id,
@@ -391,6 +394,7 @@ def run_experiment(cfg: RunConfig, run_id: str | None = None, dry_run: bool = Fa
                             windows,
                             server,
                             trial_error,
+                            artifacts,
                         )
                         metadata["baseline_stats"] = baseline
                         metadata["cooldown"] = cooldown
@@ -408,6 +412,7 @@ def run_experiment(cfg: RunConfig, run_id: str | None = None, dry_run: bool = Fa
                             windows,
                             server,
                             trial_error,
+                            artifacts,
                         )
                         metadata["baseline_stats"] = windows.get("baseline_stats", {})
                         metadata["cooldown"] = windows.get("cooldown", {})
@@ -418,6 +423,8 @@ def run_experiment(cfg: RunConfig, run_id: str | None = None, dry_run: bool = Fa
                 metrics_sampler.stop()
                 metrics_sampler.join(timeout=5.0)
                 server.stop()
+                if collectors.system:
+                    collectors.system.set_process(None)
                 time.sleep(5.0)
         status["status"] = "completed"
     except Exception as exc:
@@ -442,6 +449,10 @@ def _flush_run(
     concat_parquet([path / "telemetry.parquet" for path in dirs], run_dir / "telemetry.parquet")
     concat_parquet([path / "metrics.parquet" for path in dirs], run_dir / "metrics.parquet")
     concat_parquet([path / "requests.parquet" for path in dirs], run_dir / "requests.parquet")
+    for name in ("system", "controls", "request_events"):
+        paths = [path / f"{name}.parquet" for path in dirs if (path / f"{name}.parquet").exists()]
+        if paths:
+            concat_parquet(paths, run_dir / f"{name}.parquet")
     if trial_meta:
         frame = pd.DataFrame(
             [

@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 
 from .config import EngineConfig, ServerConfig
+from .cache import cached_snapshot
 
 
 def free_port(host: str = "127.0.0.1") -> int:
@@ -48,6 +49,19 @@ class MistralServer:
         self.context_flag_supported: bool | None = None
         self._log_file = None
         self._client = httpx.Client(timeout=10.0)
+        self.model_path = cached_snapshot(engine.model.model_id)
+        # HF caches can contain a report advertising uncached quantization variants.
+        # An explicit shard needs only the cached weights and config, not that inventory.
+        if self.model_path and engine.model.from_uqff and (self.model_path / "uqff_report.json").exists():
+            view = log_path.parent / "models" / engine.model.label
+            view.mkdir(parents=True, exist_ok=True)
+            for artifact in self.model_path.iterdir():
+                if artifact.name == "uqff_report.json" or not artifact.exists():
+                    continue
+                target = view / artifact.name
+                if not target.exists():
+                    target.symlink_to(artifact.resolve(), target_is_directory=artifact.is_dir())
+            self.model_path = view.resolve()
 
     @property
     def url(self) -> str:
@@ -76,7 +90,7 @@ class MistralServer:
             command += ["--kv-cache", engine.kv_cache]
         elif engine.gpu_memory_utilization is not None:
             command += ["--gpu-memory-utilization", str(engine.gpu_memory_utilization)]
-        command += ["-m", engine.model.model_id]
+        command += ["-m", str(self.model_path) if self.model_path else engine.model.model_id]
         if include_context and engine.max_model_len is not None:
             command += ["--max-model-len", str(engine.max_model_len)]
         if engine.model.from_uqff:

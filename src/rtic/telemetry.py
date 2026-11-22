@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import re
+import os
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 try:
@@ -195,7 +197,7 @@ class SmiFallbackSampler(threading.Thread):
         cmd = [
             "nvidia-smi",
             f"--id={self.device_index}",
-            "--query-gpu=power.draw.instant,pcie.link.gen.gpucurrent,pcie.link.width.current",
+            "--query-gpu=power.draw.instant,pcie.link.gen.gpucurrent,pcie.link.width.current,power.draw",
             "--format=csv,noheader,nounits",
         ]
         try:
@@ -210,7 +212,7 @@ class SmiFallbackSampler(threading.Thread):
         if len(parts) < 3:
             return None
         row: dict[str, Any] = {"source": "nvidia-smi"}
-        for key, value in zip(("power_instant_w", "pcie_gen", "pcie_width"), parts, strict=False):
+        for key, value in zip(("power_instant_w", "pcie_gen", "pcie_width", "power_smi_w"), parts, strict=False):
             try:
                 row[key] = float(value)
             except ValueError:
@@ -305,6 +307,75 @@ class SerialMeter(threading.Thread):
                 pass
 
 
+class SystemSampler(threading.Thread):
+    """Low-overhead Linux /proc sampling, with optional inference-process metrics."""
+    def __init__(self, rate_hz: float, context: ContextBox, buffer: SampleBuffer) -> None:
+        super().__init__(name="system-sampler", daemon=True)
+        self.rate_hz, self.context, self.buffer = rate_hz, context, buffer
+        self.stop_event = threading.Event()
+        self.errors: dict[str, str] = {}
+        self.pid: int | None = None
+        self._host_previous = None
+        self._process_previous = None
+
+    def set_process(self, pid: int | None) -> None:
+        self.pid = pid
+        self._process_previous = None
+
+    def _sample(self) -> dict[str, Any]:
+        row: dict[str, Any] = {"source": "system", "server_pid": self.pid}
+        values = [int(v) for v in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+        total, idle = sum(values), values[3] + values[4]
+        if self._host_previous is not None:
+            previous_total, previous_idle = self._host_previous
+            delta = total - previous_total
+            row["host_cpu_pct"] = 100 * (1 - (idle - previous_idle) / delta) if delta > 0 else 0.0
+        self._host_previous = total, idle
+        memory = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            name, value = line.split(":", 1)
+            memory[name] = int(value.strip().split()[0])
+        row["host_mem_total_mib"] = memory["MemTotal"] / 1024
+        row["host_mem_available_mib"] = memory["MemAvailable"] / 1024
+        row["host_mem_used_mib"] = (memory["MemTotal"] - memory["MemAvailable"]) / 1024
+        row["host_load_1m"] = float(Path("/proc/loadavg").read_text().split()[0])
+        if self.pid is not None:
+            try:
+                stat = Path(f"/proc/{self.pid}/stat").read_text().rsplit(")", 1)[1].split()
+                ticks = int(stat[11]) + int(stat[12])
+                now = time.perf_counter()
+                if self._process_previous is not None:
+                    old_ticks, old_time = self._process_previous
+                    row["process_cpu_pct"] = max(0, 100 * (ticks - old_ticks) /
+                        os.sysconf("SC_CLK_TCK") / max(now - old_time, 1e-9))
+                self._process_previous = ticks, now
+                row["process_rss_mib"] = int(stat[21]) * os.sysconf("SC_PAGE_SIZE") / 1024**2
+                for line in Path(f"/proc/{self.pid}/io").read_text().splitlines():
+                    name, value = line.split(":", 1)
+                    if name in {"read_bytes", "write_bytes"}:
+                        row[f"process_{name}"] = int(value)
+            except (OSError, ValueError, IndexError):
+                # A process can exit between reads or restrict its /proc/io file.
+                pass
+        return row
+
+    def run(self) -> None:
+        while not self.stop_event.is_set():
+            start = time.perf_counter()
+            context, phase_start = self.context.snapshot()
+            try:
+                row = self._sample()
+                row.update(context.as_dict(), ts_perf=start, ts_unix=time.time(),
+                           phase_elapsed_s=start - phase_start)
+                self.buffer.add(row)
+            except (OSError, ValueError, IndexError) as exc:
+                self.errors["system"] = repr(exc)
+            self.stop_event.wait(max(0.0, 1 / self.rate_hz - (time.perf_counter() - start)))
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+
 @dataclass
 class CollectorSet:
     context: ContextBox
@@ -313,33 +384,39 @@ class CollectorSet:
     meter: SerialMeter | None
     buffer: SampleBuffer
     errors: dict[str, str] = field(default_factory=dict)
+    system: SystemSampler | None = None
 
     def start(self) -> None:
         self.nvml.start()
         self.smi.start()
         if self.meter is not None:
             self.meter.start()
+        if self.system is not None:
+            self.system.start()
 
     def stop(self) -> None:
-        for thread in (self.nvml, self.smi, self.meter):
+        for thread in (self.nvml, self.smi, self.meter, self.system):
             if thread is not None:
                 thread.stop()
-        for thread in (self.nvml, self.smi, self.meter):
+        for thread in (self.nvml, self.smi, self.meter, self.system):
             if thread is not None:
                 thread.join(timeout=5.0)
         self.errors.update(self.nvml.errors)
         self.errors.update(self.smi.errors)
         if self.meter is not None:
             self.errors.update(self.meter.errors)
+        if self.system is not None:
+            self.errors.update(self.system.errors)
 
 
 def make_collectors(cfg: TelemetryConfig, context: ContextBox, buffer: SampleBuffer) -> CollectorSet:
-    nvml = NvmlSampler(cfg.rate_hz, context, buffer)
-    smi = SmiFallbackSampler(cfg.smi_fallback_hz, context, buffer)
+    nvml = NvmlSampler(cfg.rate_hz, context, buffer, cfg.device_index)
+    smi = SmiFallbackSampler(cfg.smi_fallback_hz, context, buffer, cfg.device_index)
     meter = None
     if cfg.serial_port:
         meter = SerialMeter(cfg.serial_port, cfg.serial_baud, cfg.serial_pattern, context, buffer)
-    return CollectorSet(context=context, nvml=nvml, smi=smi, meter=meter, buffer=buffer)
+    system = SystemSampler(cfg.system_rate_hz, context, buffer) if cfg.system_rate_hz > 0 else None
+    return CollectorSet(context=context, nvml=nvml, smi=smi, meter=meter, buffer=buffer, system=system)
 
 
 def probe_telemetry(rate_hz: float = 20.0) -> dict[str, Any]:

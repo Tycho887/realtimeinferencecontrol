@@ -5,6 +5,8 @@ import json
 import shutil
 import subprocess
 import sys
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .aggregate import aggregate_run
@@ -90,11 +92,30 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
     cfg = load_run_config(args.config)
-    run_dir = run_experiment(cfg, run_id=args.run_id, dry_run=args.dry_run)
+    if args.background:
+        if args.dry_run or cfg.design.get("type") != "campaign":
+            raise ValueError("--background requires a campaign and no --dry-run")
+        if args.resume and not args.run_id:
+            raise ValueError("--resume requires --run-id")
+        run_id = args.run_id or f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{cfg.name}-{uuid.uuid4().hex[:6]}"
+        cfg.output_root.mkdir(parents=True, exist_ok=True)
+        log = cfg.output_root / f"{run_id}.log"
+        command = [sys.executable, "-m", "rtic", "run", "--config", str(Path(args.config).resolve()), "--run-id", run_id]
+        if args.resume:
+            command.append("--resume")
+        if args.max_runtime_minutes is not None:
+            command += ["--max-runtime-minutes", str(args.max_runtime_minutes)]
+        with log.open("a") as output:
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
+                stderr=subprocess.STDOUT, start_new_session=True)
+        _print({"pid": process.pid, "run_dir": str(cfg.output_root / run_id), "log": str(log)})
+        return 0
+    run_dir = run_experiment(cfg, run_id=args.run_id, dry_run=args.dry_run,
+                             max_runtime_minutes=args.max_runtime_minutes, resume=args.resume)
     if args.dry_run:
         return 0
     print(f"run directory: {run_dir}")
-    if args.aggregate:
+    if args.aggregate and cfg.design.get("type") != "campaign":
         aggregate_run(run_dir)
         print(f"aggregated: {run_dir}")
     return 0
@@ -154,6 +175,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--run-id", default=None)
     run.add_argument("--dry-run", action="store_true")
     run.add_argument("--aggregate", action="store_true")
+    run.add_argument("--max-runtime-minutes", type=float, default=None,
+                     help="campaign admission deadline, including model startup")
+    run.add_argument("--background", action="store_true", help="detach campaign with a persistent log")
+    run.add_argument("--resume", action="store_true", help="resume a checkpointed campaign using its remaining active runtime")
     run.set_defaults(func=cmd_run)
 
     aggregate = subparsers.add_parser("aggregate", help="build windowed and model frames")

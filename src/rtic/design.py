@@ -246,6 +246,8 @@ def _telemetry_trial(cfg: RunConfig, engine: EngineConfig, start: int) -> list[T
 
 def build_trials(cfg: RunConfig) -> list[Trial]:
     design_type = str(cfg.design.get("type", "steady_state"))
+    if design_type == "campaign":
+        return _campaign_trials(cfg)
     trials: list[Trial] = []
     for engine in cfg.engines:
         if design_type == "steady_state" or design_type == "model_comparison":
@@ -261,3 +263,53 @@ def build_trials(cfg: RunConfig) -> list[Trial]:
 
 def factor_table(trials: list[Trial]) -> list[dict[str, Any]]:
     return [dict(trial.factors, trial_id=trial.trial_id) for trial in trials]
+
+
+def _campaign_trials(cfg: RunConfig) -> list[Trial]:
+    design = cfg.design
+    repeats = int(design.get("repeats", 2))
+    duration = float(design.get("segment_s", 30))
+    count = int(design.get("task_count", 64))
+    concurrency_levels = list(design.get("swarm_concurrency", [1, 2, 4, 8, 16]))
+    if repeats < 1 or duration <= 0 or count < 1:
+        raise ValueError("campaign repeats, segment_s and task_count must be positive")
+    if any(int(level) < 1 or int(level) > 64 for level in concurrency_levels):
+        raise ValueError("swarm concurrency must be between 1 and 64")
+    trials = []
+    axes = {
+        "concurrency": ("closed", [1, 4, 1, 8, 1]),
+        "arrival_rate": ("open", [2, 8, 2, 16, 2]),
+        "max_tokens": ("closed", [16, 64, 16, 128, 16]),
+    }
+    # Coverage of every model precedes additional repetitions.
+    for rep in range(1, repeats + 1):
+        for kind in ("controls", "swarm"):
+            for engine in cfg.engines:
+                conditions = list(axes) if kind == "controls" else concurrency_levels
+                for condition in conditions:
+                    factors = {"kind": kind, "model": engine.model.label, "rep": rep}
+                    if kind == "controls":
+                        mode, levels = axes[condition]
+                        factors["control_axis"] = condition
+                        segments = []
+                        for index, level in enumerate(levels):
+                            values = {"concurrency": 2 if condition == "max_tokens" else 1}
+                            values[condition] = level
+                            segments.append(_segment(
+                                f"{condition}_{index}", mode, duration, values, 512,
+                                int(level) if condition == "max_tokens" else 64, 0.0,
+                            ))
+                    else:
+                        factors.update(task_count=count, concurrency=int(condition))
+                        segments = [Segment(
+                            label="swarm", mode="swarm",
+                            duration_s=float(design.get("swarm_timeout_s", 300)),
+                            prompt_tokens=512, max_tokens=128, temperature=0.0,
+                            concurrency=int(condition),
+                        )]
+                    trials.append(Trial(
+                        trial_id=f"t{len(trials):04d}", engine_id=engine.engine_id,
+                        model_label=engine.model.label, segments=tuple(segments),
+                        warmup_s=cfg.protocol.warmup_s, factors=factors, rep=rep,
+                    ))
+    return trials

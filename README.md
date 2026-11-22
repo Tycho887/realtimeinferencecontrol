@@ -1,8 +1,11 @@
 # realtimeinferencecontrol
 
-Experiment pipeline for measuring NVIDIA telemetry while running mistral.rs inference under
-controlled LLM workloads, then building ARIMAX / grey-box plant models for later Kalman-filter
-and MPC work.
+[Preliminary control and swarm results](docs/preliminary_results_20261123.md)
+
+Testing package for executing mistral.rs experiments with controlled inputs and collecting
+NVIDIA and Linux telemetry. Independently recorded power measurements can be aligned later
+using the exported timestamps. Model fitting demonstrates the input/output identification
+workflow for subsequent plant modelling and control work.
 
 ## What it does
 
@@ -41,6 +44,58 @@ uv run rtic doctor --config configs/smoke.yaml
 
 ## Quick start
 
+For the live request-control and agent-swarm campaign:
+
+```bash
+# Short hardware and API check across all three models
+uv run rtic run --config configs/preliminary_control_swarm_smoke.yaml
+
+# Repeated control traces and scored document-analysis workloads
+uv run rtic run --config configs/preliminary_control_swarm.yaml --max-runtime-minutes 90
+
+# Detach a long campaign and preserve its output in data/runs/<run-id>.log
+uv run rtic run --config configs/preliminary_control_swarm.yaml --run-id preliminary --background
+
+# Recover a stopped campaign; model settings and the trial plan must match
+uv run rtic run --config configs/preliminary_control_swarm.yaml --run-id preliminary --resume --background
+```
+
+The campaign changes concurrent-request admission, Poisson arrival rate, and requested output
+length while each model stays loaded. Existing requests finish after a control change; the
+dispatcher does not drain between segments. Engine batching and prefill flags remain fixed.
+Each control has five 30-second segments and two repetitions. First passes across all three
+models precede additional repetitions.
+
+The swarm processes 64 reproducible synthetic incident reports with 1, 2, 4, 8, and 16 concurrent
+agent sessions. Every report gets an extraction turn and a verification turn, followed by a
+coordinator synthesis of the combined counts. The same task set is used on every model. Results
+include correctness, useful reports/s, full-workflow speedup, reported power, and queueing.
+Agent sessions share a loaded model; running sequences remain subject to its configured limit.
+
+The campaign writes `report.md`, control plots, `control_levels.csv`, `control_effects.csv`,
+`swarm_summary.csv`, and `fit_arx_demo.json` automatically. Raw trial files additionally include
+`controls.parquet`, `request_events.parquet`, `request_events.jsonl`, `system.parquet`, and
+`swarm_results.jsonl`. UTC and monotonic timestamps support later alignment with independently
+recorded external power. Streamed content chunks are labelled as a throughput proxy when server
+token usage is unavailable; they can differ from model tokens, particularly during reasoning.
+Linux host and server-process CPU/memory telemetry is sampled from `/proc` at 1 Hz.
+
+The runtime limit includes model startup and stops new admissions at the deadline, with up to
+30 seconds for final drainage. Each finished trial is checkpointed; skipped and partial trials
+are identified in `run.json`. Existing run directories cannot be overwritten by a campaign.
+Run from a quiet GPU host; the local WSL GPU remains shared with Windows applications.
+Resume retains completed trials, archives unfinished trial files under `interrupted/`, and
+uses the remaining active-runtime budget inferred from checkpoints and the event log. Recovery
+downtime is excluded from that budget and recorded separately from wall elapsed time. Source
+snapshots and clock anchors are recorded for each resumed session. A live campaign cannot be
+resumed concurrently. SIGTERM triggers checkpoint cleanup; a detached campaign survives the
+lifetime of the terminal or execution tool that launches it.
+
+Cached model and tokenizer snapshots are used locally when available. For explicit UQFF shards,
+the runner creates symlinks inside the run directory without the cache inventory manifest,
+which can advertise quantization variants absent from a partial Hugging Face cache. Original
+cached files are preserved and checkpoint revisions are recorded.
+
 ```bash
 # Small end-to-end run (one model, four short trials)
 uv run rtic run --config configs/smoke.yaml --aggregate
@@ -64,7 +119,7 @@ uv run rtic run --config configs/telemetry_characterization.yaml --aggregate
 uv run rtic run --config configs/model_comparison.yaml --aggregate
 ```
 
-Then:
+For steady-state configurations, fit and plot the resulting data:
 
 ```bash
 RUN=$(ls -dt data/runs/* | head -1)
@@ -147,5 +202,13 @@ Key modelling columns in `windowed.parquet`:
 
 ## Tests
 
-The project has no unit-test suite. Verification is `rtic doctor`, the smoke experiment, and the
-QC flags written by `rtic aggregate`.
+Run `uv run python -m unittest discover -s tests -v` for mock-streaming control, overload,
+cancellation, counter-reset, segment-boundary, cache, swarm scoring, and ARX checks. Then use
+`rtic doctor` and the campaign smoke experiment for hardware/API verification.
+
+Aggregation version 2 builds bins separately inside actual segment windows, integrates power
+over the actual duration including partial bins, and preserves cumulative-counter increments
+between bins. Cooldown QC reads `windows.cooldown`; NVML sample QC covers measurement time.
+The original raw artifacts remain usable. Running `rtic aggregate` explicitly regenerates
+derived frames using these corrected definitions; previously saved fit files are not refreshed
+automatically.

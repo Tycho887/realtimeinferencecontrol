@@ -75,6 +75,8 @@ class TelemetryConfig:
     serial_port: str | None = None
     serial_baud: int = 115200
     serial_pattern: str = r"(?P<power>[-+0-9.]+)"
+    system_rate_hz: float = 1.0
+    device_index: int = 0
 
 
 @dataclass(frozen=True)

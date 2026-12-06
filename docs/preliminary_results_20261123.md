@@ -65,16 +65,14 @@ gap remain visible in the data and report.
 
 Useful artifacts:
 
-- [Full report with control, swarm and fitting plots](../data/runs/preliminary-control-swarm-20261122/report.md)
-- [Control effects and variability](../data/runs/preliminary-control-swarm-20261122/control_effects.csv)
-- [Swarm timing, accuracy, power and queueing](../data/runs/preliminary-control-swarm-20261122/swarm_summary.csv)
-- [Fitting metrics and parameters](../data/runs/preliminary-control-swarm-20261122/fit_arx_demo.json)
-- [Swarm comparison figure](../data/runs/preliminary-control-swarm-20261122/plots/swarm_comparison.png)
-- [Held-out arrival-rate power fits](../data/runs/preliminary-control-swarm-20261122/plots/arx_arrival_power.png)
-- [Campaign configuration](../configs/preliminary_control_swarm.yaml)
+- [Full report with control, swarm and fitting plots](../data/archive/preliminary-control-swarm-20261122/report.md)
+- [Control effects and variability](../data/archive/preliminary-control-swarm-20261122/control_effects.csv)
+- [Swarm timing, accuracy, power and queueing](../data/archive/preliminary-control-swarm-20261122/swarm_summary.csv)
+- [Fitting metrics and parameters](../data/archive/preliminary-control-swarm-20261122/fit_arx_demo.json)
+- [Swarm comparison figure](../data/archive/preliminary-control-swarm-20261122/plots/swarm_comparison.png)
+- [Held-out arrival-rate power fits](../data/archive/preliminary-control-swarm-20261122/plots/arx_arrival_power.png)
+- [Archived campaign configuration](../data/archive/preliminary-control-swarm-20261122/config.yaml)
 
-Run a new campaign with:
-
-```bash
-uv run rtic run --config configs/preliminary_control_swarm.yaml --background
-```
+The historical `rtic run` command used the
+[archived campaign source](../data/archive/preliminary-control-swarm-20261122/source/).
+For the current collector and ARIMAX workflow, see the [arrival-rate experiment](../README.md#arrival-rate-experiment).

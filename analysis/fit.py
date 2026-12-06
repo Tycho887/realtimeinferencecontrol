@@ -1,4 +1,4 @@
-"""Offline model fits over a saved experiment run.
+"""Exploratory steady-state and step-response fits over a saved experiment run.
 
 Reads only the parquet/meta.json artifacts written by experiment.py. No imports
 from plantapi. Set RUN_DIR below (None = newest run under data/runs) and run
@@ -8,15 +8,12 @@ from plantapi. Set RUN_DIR below (None = newest run under data/runs) and run
 from __future__ import annotations
 
 import json
-import warnings
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 from scipy.optimize import curve_fit
-from statsmodels.stats.diagnostic import acorr_ljungbox
-from statsmodels.tsa.arima.model import ARIMA
 
 RUN_DIR: str | Path | None = None  # None -> newest run under data/runs
 
@@ -31,7 +28,9 @@ def resolve_run_dir(run_dir: str | Path | None = None) -> Path:
         if not path.is_dir() or not meta.exists():
             continue
         try:
-            if "plant_config" in json.loads(meta.read_text()):
+            config = json.loads(meta.read_text())
+            if ("plant_config" in config and not config.get("smoke")
+                    and config.get("status", "completed") == "completed"):
                 runs.append(path)
         except ValueError:
             continue
@@ -205,92 +204,10 @@ def fit_step_response(run_dir: str | Path, max_fit_s: float = 60.0) -> dict[str,
     return payload
 
 
-def fit_arimax(run_dir: str | Path, max_p: int = 2, max_q: int = 2, max_d: int = 1) -> dict[str, Any]:
-    """ARIMAX of sampled GPU power with workload exogenous variables."""
-    run_dir = Path(run_dir)
-    data = load_run(run_dir)
-    telemetry, controls = data["telemetry"], data["controls"]
-    if telemetry.empty:
-        raise ValueError("no telemetry for ARIMAX fit")
-    frame = telemetry.groupby(["trial_id", "ts_perf"], as_index=False).agg(
-        power_w=("power_w", "sum"),
-        util_gpu_pct=("util_gpu_pct", "mean"),
-        segment_label=("segment_label", "first"),
-        phase=("phase", "first"),
-    )
-    frame = frame[frame["phase"] == "measure"]
-    if not controls.empty:
-        exog_map = controls.groupby(["trial_id", "segment_label"], as_index=False).agg(
-            concurrency=("concurrency", "first"), arrival_rate=("arrival_rate", "first")
-        )
-        frame = frame.merge(exog_map, on=["trial_id", "segment_label"], how="left")
-    frame = frame.dropna(subset=["power_w"]).sort_values(["trial_id", "ts_perf"])
-    frame["t_rel_s"] = frame.groupby("trial_id")["ts_perf"].transform(lambda s: s - s.min())
-    exog = [
-        c
-        for c in ("concurrency", "arrival_rate", "util_gpu_pct")
-        if c in frame.columns and frame[c].notna().any()
-    ]
-    frame = frame.dropna(subset=exog)
-    if len(frame) < 50:
-        raise ValueError("not enough samples for ARIMAX fit")
-    trials = list(dict.fromkeys(frame["trial_id"]))
-    split = max(1, int(len(trials) * 0.8))
-    train = frame[frame["trial_id"].isin(set(trials[:split]))]
-    test = frame[~frame["trial_id"].isin(set(trials[:split]))]
-    if len(test) < 5:
-        test = frame.iloc[-max(5, len(frame) // 5):]
-        train = frame.iloc[: len(frame) - len(test)]
-    endog = train["power_w"].astype(float)
-    exog_train = train[exog].astype(float) if exog else None
-    results = []
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        for p in range(max_p + 1):
-            for d in range(max_d + 1):
-                for q in range(max_q + 1):
-                    if p == 0 and q == 0 and d == 0:
-                        continue
-                    try:
-                        fitted = ARIMA(
-                            endog, exog=exog_train, order=(p, d, q), trend="c" if d == 0 else "n"
-                        ).fit()
-                        results.append({"order": [p, d, q], "aic": float(fitted.aic), "fit": fitted})
-                    except Exception:
-                        continue
-    if not results:
-        raise RuntimeError("all ARIMAX fits failed")
-    best = min(results, key=lambda item: item["aic"])
-    fitted = best["fit"]
-    rmse = None
-    if len(test) > 0 and exog:
-        try:
-            pred = fitted.forecast(steps=len(test), exog=test[exog].astype(float))
-            rmse = float(np.sqrt(np.mean((pred.to_numpy() - test["power_w"].to_numpy()) ** 2)))
-        except Exception:
-            rmse = None
-    residual = fitted.resid.dropna()
-    ljung = acorr_ljungbox(residual, lags=[min(10, max(1, len(residual) // 5))], return_df=True)
-    payload = {
-        "kind": "arimax",
-        "order": best["order"],
-        "aic": best["aic"],
-        "exog": exog,
-        "n_train": int(len(train)),
-        "n_test": int(len(test)),
-        "test_rmse_w": rmse,
-        "params": {str(k): float(v) for k, v in fitted.params.items()},
-        "ljung_box_pvalue": float(ljung["lb_pvalue"].iloc[-1]) if len(ljung) else None,
-        "candidate_count": len(results),
-    }
-    _write_json(run_dir, "fit_arimax.json", payload)
-    return payload
-
-
 if __name__ == "__main__":
     target = resolve_run_dir(RUN_DIR)
     print(f"fitting run: {target}")
-    for fit in (fit_greybox, fit_step_response, fit_arimax):
+    for fit in (fit_greybox, fit_step_response):
         try:
             payload = fit(target)
             print(f"  {fit.__name__}: ok ({payload['kind']})")

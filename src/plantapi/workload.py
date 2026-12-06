@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import random
 import time
@@ -28,7 +29,7 @@ WORDS = (
 ).split()
 
 
-def _cached_snapshot(model_id: str) -> Path | None:
+def cached_model_snapshot(model_id: str) -> Path | None:
     """Locate a cached HF snapshot without a network lookup."""
     local = Path(model_id).expanduser()
     if local.is_dir():
@@ -73,7 +74,7 @@ def _prompt_text(tokenizer: Tokenizer, target: int, seed: int) -> str:
 
 class PromptFactory:
     def __init__(self, tokenizer_id: str) -> None:
-        snapshot = _cached_snapshot(tokenizer_id)
+        snapshot = cached_model_snapshot(tokenizer_id)
         tokenizer_file = snapshot / "tokenizer.json" if snapshot else Path(tokenizer_id)
         self.tokenizer = (
             Tokenizer.from_file(str(tokenizer_file))
@@ -140,7 +141,7 @@ class RequestResult:
 
 
 def validate_segments(segments: list[Segment]) -> None:
-    if not segments or any(s.duration_s <= 0 for s in segments):
+    if not segments or any(not math.isfinite(s.duration_s) or s.duration_s <= 0 for s in segments):
         raise ValueError("schedule must contain positive-duration segments")
     for segment in segments:
         if segment.mode not in {"closed", "open"}:
@@ -149,8 +150,9 @@ def validate_segments(segments: list[Segment]) -> None:
             concurrency = segment.concurrency if segment.concurrency is not None else 1
             if not 1 <= concurrency <= 64:
                 raise ValueError("concurrency must be between 1 and 64")
-        if segment.mode == "open" and (segment.arrival_rate or 0) < 0:
-            raise ValueError("arrival rate must be nonnegative")
+        rate = segment.arrival_rate or 0
+        if segment.mode == "open" and (not math.isfinite(rate) or rate < 0):
+            raise ValueError("arrival rate must be finite and nonnegative")
 
 
 def _itl_stats(times: list[float]) -> tuple[float | None, float | None]:
@@ -341,37 +343,48 @@ class _Runner:
                 windows.append(
                     {"label": segment.label, "start_perf": actual, "scheduled_start_perf": scheduled}
                 )
-                controls.append(
-                    {
-                        "trial_id": trial_id,
-                        "phase": phase,
-                        "segment_label": segment.label,
-                        "ts_perf": actual,
-                        "ts_unix": time.time(),
-                        "scheduled_perf": scheduled,
-                        "lateness_ms": 1000 * (actual - scheduled),
-                        "mode": segment.mode,
-                        "concurrency": segment.concurrency,
-                        "arrival_rate": segment.arrival_rate,
-                        "prompt_tokens": segment.prompt_tokens,
-                        "max_tokens": segment.max_tokens,
-                        "temperature": segment.temperature,
-                        "in_flight": self.in_flight,
-                    }
-                )
+                control = {
+                    "trial_id": trial_id,
+                    "phase": phase,
+                    "segment_label": segment.label,
+                    "ts_perf": actual,
+                    "ts_unix": time.time(),
+                    "scheduled_perf": scheduled,
+                    "lateness_ms": 1000 * (actual - scheduled),
+                    "mode": segment.mode,
+                    "concurrency": segment.concurrency,
+                    "arrival_rate": segment.arrival_rate,
+                    "prompt_tokens": segment.prompt_tokens,
+                    "max_tokens": segment.max_tokens,
+                    "temperature": segment.temperature,
+                    "in_flight": self.in_flight,
+                    "attempted": 0,
+                    "admitted": 0,
+                    "dropped": 0,
+                }
+                controls.append(control)
                 if on_transition:
                     on_transition(segment, actual)
-                next_arrival = actual
-                while time.perf_counter() < stop:
+                rate = segment.arrival_rate or 0
+                next_arrival = actual + rng.expovariate(rate) if segment.mode == "open" and rate else math.inf
+                while True:
                     now = time.perf_counter()
                     if segment.mode == "closed":
-                        while len(pending) < min(64, segment.concurrency or 1):
+                        while now < stop and len(pending) < min(64, segment.concurrency or 1):
+                            control["attempted"] += 1
+                            control["admitted"] += 1
                             launch(segment)
-                    elif (segment.arrival_rate or 0) > 0:
+                    else:
                         while next_arrival <= now and next_arrival < stop:
-                            if len(pending) < 64:
+                            control["attempted"] += 1
+                            if now < stop and len(pending) < 64:
+                                control["admitted"] += 1
                                 launch(segment)
-                            next_arrival += rng.expovariate(segment.arrival_rate)
+                            else:
+                                control["dropped"] += 1
+                            next_arrival += rng.expovariate(rate)
+                    if now >= stop:
+                        break
                     await asyncio.sleep(min(0.01, max(0.0, stop - time.perf_counter())))
                 scheduled += segment.duration_s
             ended = time.perf_counter()
@@ -390,6 +403,7 @@ class _Runner:
             "end_perf": ended,
             "segments": windows,
             "drain_end_perf": time.perf_counter(),
+            "warnings": list(self.warnings),
         }
         return window, controls
 

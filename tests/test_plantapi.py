@@ -61,3 +61,77 @@ def test_segment_validation():
             "http://127.0.0.1:1", None,
             [Segment(label="a", duration_s=1, mode="open", arrival_rate=-1.0)],
         )
+
+
+def test_open_loop_admission_counts_drops_at_capacity(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from plantapi import workload
+
+    now = 0.0
+    sleep = asyncio.sleep
+
+    async def advance(delay):
+        nonlocal now
+        now += delay
+        await sleep(0)
+
+    async def keep_pending(*args):
+        await asyncio.Future()
+
+    monkeypatch.setattr(workload, "time", SimpleNamespace(perf_counter=lambda: now, time=lambda: now))
+    monkeypatch.setattr(workload.asyncio, "sleep", advance)
+    monkeypatch.setattr(workload._Runner, "_request", keep_pending)
+    _, _, controls = run_schedule(
+        "http://127.0.0.1:1", None,
+        [Segment("busy", 0.03, mode="open", arrival_rate=10000),
+         Segment("idle", 0.01, mode="open", arrival_rate=0)],
+        drain_s=0,
+        seed=13,
+    )
+    busy, idle = controls
+    assert busy["admitted"] == 64
+    assert busy["dropped"] > 0
+    assert busy["attempted"] == busy["admitted"] + busy["dropped"]
+    assert idle["attempted"] == idle["admitted"] == idle["dropped"] == 0
+
+
+def test_metrics_scrape_rows_share_the_collector_timestamp():
+    import httpx
+
+    from plantapi.collector import Collector, _MetricsSampler
+
+    collector = Collector()
+    collector.set_context(trial_id="one", phase="measure", segment_label="block_01")
+    sampler = _MetricsSampler("http://127.0.0.1:1", 5, collector)
+    sampler._client.close()
+    transport = httpx.MockTransport(lambda _: httpx.Response(
+        200, text='http_requests_in_flight 4\nmistralrs_running{model="test"} 3\nignored_metric 8\n'
+    ))
+    with httpx.Client(transport=transport) as client:
+        sampler._client = client
+        stamp = collector.stamp()
+        rows = sampler._scrape(stamp)
+    assert [row["name"] for row in rows] == ["http_requests_in_flight", "mistralrs_running"]
+    assert sampler.latest == {"http_requests_in_flight": 4}
+    assert all(all(row[field] == value for field, value in stamp.items()) for row in rows)
+
+
+def test_labeled_request_gauges_sum_completion_requests():
+    import httpx
+
+    from plantapi.collector import Collector, _MetricsSampler
+
+    collector = Collector()
+    sampler = _MetricsSampler("http://127.0.0.1:1", 5, collector)
+    sampler._client.close()
+    gauges = '''http_requests_in_flight{path="/v1/models",method="GET"} 1
+http_requests_in_flight{method="POST",path="/v1/completions",model="test"} 4
+http_requests_in_flight{method="POST",path="/v1/chat/completions",model="test"} 2
+'''
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=gauges))
+    with httpx.Client(transport=transport) as client:
+        sampler._client = client
+        assert len(sampler._scrape(collector.stamp())) == 3
+    assert sampler.latest["http_requests_in_flight"] == 6

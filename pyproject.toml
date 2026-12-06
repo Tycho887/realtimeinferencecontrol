@@ -28,3 +28,6 @@ packages = ["src/plantapi"]
 
 [tool.uv]
 package = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
